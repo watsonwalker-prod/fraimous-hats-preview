@@ -413,19 +413,50 @@
   })();
 
   document.querySelectorAll("[data-pdp-gallery]").forEach(function (gal) {
-    var stageA = gal.querySelector("[data-stage-a]");
-    var stageB = gal.querySelector("[data-stage-b]");
+    var pdp = gal.closest("[data-pdp]") || document;
+    var stageA = pdp.querySelector("[data-stage-a]") || gal.querySelector("[data-stage-a]");
+    var stageB = pdp.querySelector("[data-stage-b]") || gal.querySelector("[data-stage-b]");
     if (!stageA) return;
     var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    var fineHover = window.matchMedia("(hover: hover) and (pointer: fine)");
     var autoplayOn = gal.getAttribute("data-autoplay") === "1" && !reduced;
-    var thumbs = Array.prototype.slice.call(gal.querySelectorAll(".pdp-thumb"));
     var timer = null;
+    var resumeTimer = null;
     var idx = 0;
     var paused = false;
     var usingB = false;
+    var showToken = 0;
+    var started = false;
+
+    // Only allow same-origin product images. Blocks javascript:/data:/protocol-relative URLs.
+    function safeSrc(raw) {
+      var src = String(raw || "").trim();
+      if (!src || src.charAt(0) !== "/" || src.indexOf("//") !== -1 || src.indexOf("\\") !== -1) return "";
+      if (src.indexOf("/images/") !== 0) return "";
+      if (src.indexOf("..") !== -1) return "";
+      if (!/\.(webp|jpe?g|png|gif|avif)(\?[#\w&=.-]*)?$/i.test(src)) return "";
+      return src;
+    }
+
+    function safeAlt(raw) {
+      return String(raw || "").replace(/[<>&"]/g, "");
+    }
+
+    function liveThumbs() {
+      return Array.prototype.slice.call(pdp.querySelectorAll(".pdp-thumb")).filter(function (t) {
+        return t.isConnected && !!safeSrc(t.getAttribute("data-src"));
+      });
+    }
+
+    function fitTargets() {
+      return [gal].concat(Array.prototype.slice.call(pdp.querySelectorAll(".pdp-gallery")));
+    }
 
     function applyFit(thumb) {
-      gal.classList.toggle("is-product", !!(thumb && thumb.getAttribute("data-fit") === "contain"));
+      var on = !!(thumb && thumb.getAttribute("data-fit") === "contain");
+      fitTargets().forEach(function (node) {
+        node.classList.toggle("is-product", on);
+      });
     }
 
     function applyFocus(el, thumb) {
@@ -435,34 +466,71 @@
       el.style.objectPosition = focus;
     }
 
+    function markThumb(thumb) {
+      liveThumbs().forEach(function (t) {
+        var on = t === thumb;
+        t.classList.toggle("is-on", on);
+        if (on) t.setAttribute("aria-current", "true");
+        else t.removeAttribute("aria-current");
+      });
+    }
+
+    function loadInto(el, src, alt, thumb) {
+      return new Promise(function (resolve) {
+        if (!el) {
+          resolve(false);
+          return;
+        }
+        function succeed() {
+          el.removeEventListener("load", succeed);
+          el.removeEventListener("error", fail);
+          resolve(true);
+        }
+        function fail() {
+          el.removeEventListener("load", succeed);
+          el.removeEventListener("error", fail);
+          resolve(false);
+        }
+        el.alt = alt;
+        applyFocus(el, thumb);
+        if (el.getAttribute("src") === src && el.complete && el.naturalWidth > 0) {
+          resolve(true);
+          return;
+        }
+        el.addEventListener("load", succeed);
+        el.addEventListener("error", fail);
+        el.setAttribute("src", src);
+        if (el.complete && el.naturalWidth > 0) succeed();
+      });
+    }
+
     function show(thumb, fade) {
-      if (!thumb) return;
-      var src = thumb.getAttribute("data-src");
-      var alt = thumb.getAttribute("data-alt") || "";
-      if (!src) return;
+      if (!thumb || !thumb.isConnected) return Promise.resolve(false);
+      var src = safeSrc(thumb.getAttribute("data-src"));
+      var alt = safeAlt(thumb.getAttribute("data-alt"));
+      if (!src) return Promise.resolve(false);
+      var thumbs = liveThumbs();
       var i = thumbs.indexOf(thumb);
       if (i >= 0) idx = i;
       applyFit(thumb);
-      var canFade = fade && !reduced && stageB;
-      if (canFade) {
-        var incoming = usingB ? stageA : stageB;
-        var outgoing = usingB ? stageB : stageA;
-        incoming.src = src;
-        incoming.alt = alt;
-        applyFocus(incoming, thumb);
-        incoming.classList.add("is-on");
-        outgoing.classList.remove("is-on");
-        usingB = !usingB;
-      } else {
-        stageA.src = src;
-        stageA.alt = alt;
-        applyFocus(stageA, thumb);
-        stageA.classList.add("is-on");
-        if (stageB) stageB.classList.remove("is-on");
-        usingB = false;
+      markThumb(thumb);
+      var token = ++showToken;
+      // Load into the hidden layer whenever replacing a visible image so the stage never blanks.
+      var visible = usingB && stageB ? stageB : stageA;
+      var sameVisible = visible.getAttribute("src") === src && visible.classList.contains("is-on");
+      if (sameVisible) {
+        return Promise.resolve(true);
       }
-      thumbs.forEach(function (t) {
-        t.classList.toggle("is-on", t === thumb);
+      var useCross = !!(stageB && !reduced && visible.classList.contains("is-on"));
+      var incoming = useCross ? (visible === stageA ? stageB : stageA) : stageA;
+      var outgoing = useCross ? visible : stageB;
+
+      return loadInto(incoming, src, alt, thumb).then(function (ok) {
+        if (!ok || token !== showToken) return false;
+        incoming.classList.add("is-on");
+        if (outgoing && outgoing !== incoming) outgoing.classList.remove("is-on");
+        usingB = incoming === stageB;
+        return true;
       });
     }
 
@@ -473,45 +541,95 @@
       }
     }
 
+    function clearResume() {
+      if (resumeTimer) {
+        clearTimeout(resumeTimer);
+        resumeTimer = null;
+      }
+    }
+
     function start() {
       stop();
+      var thumbs = liveThumbs();
       if (autoplayOn && thumbs.length >= 2 && !paused) {
         timer = setInterval(function () {
           if (paused) return;
-          idx = (idx + 1) % thumbs.length;
-          show(thumbs[idx], true);
+          var list = liveThumbs();
+          if (list.length < 2) return;
+          idx = (idx + 1) % list.length;
+          show(list[idx], true);
         }, 4000);
       }
     }
 
-    thumbs.forEach(function (thumb) {
-      thumb.addEventListener("click", function () {
-        show(thumb, false);
-        paused = true;
-        stop();
-        window.setTimeout(function () {
-          paused = false;
-          start();
-        }, 8000);
-      });
-    });
-
-    gal.addEventListener("pointerenter", function () {
+    function pauseFor(ms) {
       paused = true;
       stop();
+      clearResume();
+      if (ms > 0) {
+        resumeTimer = window.setTimeout(function () {
+          resumeTimer = null;
+          paused = false;
+          start();
+        }, ms);
+      }
+    }
+
+    function syncFromDom() {
+      stageA = pdp.querySelector("[data-stage-a]") || stageA;
+      stageB = pdp.querySelector("[data-stage-b]") || stageB;
+      var thumbs = liveThumbs();
+      if (!thumbs.length) {
+        stop();
+        return;
+      }
+      if (idx >= thumbs.length) idx = 0;
+      var current = thumbs[idx];
+      var on = thumbs.filter(function (t) { return t.classList.contains("is-on"); })[0] || current;
+      idx = Math.max(thumbs.indexOf(on), 0);
+      if (!started) {
+        started = true;
+        show(thumbs[idx], false).then(function () {
+          start();
+        });
+      } else {
+        start();
+      }
+    }
+
+    // Event delegation survives thumb removals / narrow-layout moves from member-popover.js.
+    pdp.addEventListener("click", function (e) {
+      var thumb = e.target && e.target.closest ? e.target.closest(".pdp-thumb") : null;
+      if (!thumb || !pdp.contains(thumb)) return;
+      e.preventDefault();
+      show(thumb, true);
+      pauseFor(8000);
     });
-    gal.addEventListener("pointerleave", function () {
+
+    pdp.addEventListener("pdp-gallery-sync", function () {
+      syncFromDom();
+    });
+
+    // Pause autoplay only for real hover pointers. Touch leave can stick paused forever.
+    function hoverTarget() {
+      return stageA.closest(".pdp-gallery") || gal;
+    }
+    hoverTarget().addEventListener("pointerenter", function (e) {
+      if (!fineHover.matches || e.pointerType === "touch") return;
+      paused = true;
+      stop();
+      clearResume();
+    });
+    hoverTarget().addEventListener("pointerleave", function (e) {
+      if (!fineHover.matches || e.pointerType === "touch") return;
       paused = false;
       start();
     });
 
-    var initial = gal.querySelector(".pdp-thumb.is-on") || thumbs[0];
-    if (initial) {
-      idx = Math.max(thumbs.indexOf(initial), 0);
-      applyFit(initial);
-      applyFocus(stageA, initial);
-    }
-    start();
+    syncFromDom();
+    // member-popover.js runs after this file; catch late dedupe/layout moves.
+    window.setTimeout(syncFromDom, 0);
+    window.setTimeout(syncFromDom, 100);
   });
 
   (function () {
