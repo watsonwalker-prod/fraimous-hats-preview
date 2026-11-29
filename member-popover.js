@@ -235,24 +235,24 @@
 })();
 
 (function () {
-  var blocked = {};
+  // Deduplicate gallery thumbs that match the hero. Do NOT hijack stage img.src —
+  // that silently blocked autoplay and thumbnail selection from updating the large image.
   function imagePath(src) {
     if (!src) return "";
     try { return new URL(src, location.origin).pathname; }
     catch (e) { return src; }
   }
-  function blockSrc(img) {
-    if (!img || img.getAttribute("data-hero-guard")) return;
-    img.setAttribute("data-hero-guard", "1");
-    var proto = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
-    Object.defineProperty(img, "src", {
-      configurable: true,
-      get: function () { return proto.get.call(this); },
-      set: function (value) {
-        if (blocked[imagePath(value)]) return;
-        proto.set.call(this, value);
-      }
-    });
+  function safeGallerySrc(raw) {
+    var src = String(raw || "").trim();
+    if (!src || src.charAt(0) !== "/" || src.indexOf("//") !== -1 || src.indexOf("\\") !== -1) return "";
+    if (src.indexOf("/images/") !== 0 || src.indexOf("..") !== -1) return "";
+    if (!/\.(webp|jpe?g|png|gif|avif)(\?[#\w&=.-]*)?$/i.test(src)) return "";
+    return src;
+  }
+  function notifyGallery(pdp) {
+    try {
+      pdp.dispatchEvent(new CustomEvent("pdp-gallery-sync", { bubbles: true }));
+    } catch (e) {}
   }
   function frameMad(a, b) {
     if (!a || !b || a.length !== b.length) return 999;
@@ -281,20 +281,26 @@
       var pdp = gal.closest("[data-pdp]") || document;
       var hero = pdp.querySelector(".pdp-hero img");
       var heroPath = imagePath(hero && hero.getAttribute("src"));
-      if (heroPath) blocked[heroPath] = true;
-      pdp.querySelectorAll("[data-stage-a],[data-stage-b]").forEach(blockSrc);
       function drop(path) {
         if (!path) return;
-        blocked[path] = true;
+        var removed = false;
         pdp.querySelectorAll(".pdp-thumb").forEach(function (thumb) {
-          if (imagePath(thumb.getAttribute("data-src")) === path) thumb.remove();
-        });
-        pdp.querySelectorAll("[data-stage-a],[data-stage-b]").forEach(function (img) {
-          if (imagePath(img.getAttribute("src")) === path) {
-            var next = pdp.querySelector(".pdp-thumb");
-            if (next) img.src = next.getAttribute("data-src");
+          if (imagePath(thumb.getAttribute("data-src")) === path) {
+            thumb.remove();
+            removed = true;
           }
         });
+        var next = pdp.querySelector(".pdp-thumb");
+        var nextSrc = next && safeGallerySrc(next.getAttribute("data-src"));
+        pdp.querySelectorAll("[data-stage-a],[data-stage-b]").forEach(function (img) {
+          if (imagePath(img.getAttribute("src")) !== path) return;
+          if (!nextSrc) return;
+          img.setAttribute("src", nextSrc);
+          var alt = next.getAttribute("data-alt") || "";
+          img.alt = String(alt).replace(/[<>&"]/g, "");
+          img.classList.add("is-on");
+        });
+        if (removed) notifyGallery(pdp);
       }
       if (heroPath) drop(heroPath);
       var narrow = window.matchMedia("(max-width: 900px)").matches;
@@ -314,9 +320,13 @@
           }
         }
         if (!gal.querySelector(".pdp-stage, .pdp-thumbs")) gal.hidden = true;
+        notifyGallery(pdp);
       }
       var heroSrc = hero && hero.getAttribute("src");
-      if (!heroSrc) return;
+      if (!heroSrc) {
+        notifyGallery(pdp);
+        return;
+      }
       frameSample(heroSrc).then(function (heroSample) {
         var thumbs = Array.prototype.slice.call(pdp.querySelectorAll(".pdp-thumb"));
         return Promise.all(thumbs.map(function (thumb) {
@@ -326,7 +336,10 @@
         }));
       }).then(function (rows) {
         rows.forEach(function (row) { if (row.distance < 16) drop(row.path); });
-      }).catch(function () {});
+        notifyGallery(pdp);
+      }).catch(function () {
+        notifyGallery(pdp);
+      });
     });
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
